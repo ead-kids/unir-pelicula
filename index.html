@@ -30,7 +30,6 @@ a#dl{display:none;background:#16a34a;color:#fff;padding:14px;border-radius:10px;
 <div class="card" id="log"></div>
 <a id="dl">Descargar</a>
 
-<script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
 <script>
 // <retime>
 // Reajusta los tiempos (PTS/DTS/PCR) de cada fragmento MPEG-TS para que
@@ -132,6 +131,252 @@ function retime(rt,b){
 }
 // </retime>
 
+// <mp4>
+// Arma un MP4 normal (ftyp + moov + mdat) a partir de los fragmentos TS ya
+// corregidos. Copia el H.264 y el AAC tal cual: no recomprime nada.
+const cat=l=>{let n=0;for(const x of l)n+=x.length;const o=new Uint8Array(n);let p=0;for(const x of l){o.set(x,p);p+=x.length}return o};
+const U32=v=>new Uint8Array([(v>>>24)&255,(v>>>16)&255,(v>>>8)&255,v&255]);
+const U16=v=>new Uint8Array([(v>>8)&255,v&255]);
+const STR=s=>new Uint8Array([...s].map(c=>c.charCodeAt(0)));
+const Z=n=>new Uint8Array(n);
+const box=(t,...p)=>{const body=cat(p);return cat([U32(body.length+8),STR(t),body])};
+const fbox=(t,ver,...p)=>box(t,U32(ver),...p);
+const words=a=>{const o=new Uint8Array(a.length*4),d=new DataView(o.buffer);for(let i=0;i<a.length;i++)d.setUint32(i*4,a[i]>>>0);return o};
+const rle=a=>{const o=[];for(const v of a){const l=o.length;if(l&&o[l-1][1]===v)o[l-1][0]++;else o.push([1,v])}return o};
+const MAT=words([0x10000,0,0,0,0x10000,0,0,0,0x40000000]);
+const SRATES=[96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350];
+
+function spsInfo(sps){
+  const b=[];
+  for(let i=1;i<sps.length;i++){if(i>=3&&sps[i]===3&&sps[i-1]===0&&sps[i-2]===0)continue;b.push(sps[i])}
+  let pos=0;
+  const bit=()=>{const v=(b[pos>>3]>>(7-(pos&7)))&1;pos++;return v};
+  const bits=n=>{let v=0;for(let i=0;i<n;i++)v=v*2+bit();return v};
+  const ue=()=>{let z=0;while(bit()===0&&z<32)z++;return z?(2**z-1)+bits(z):0};
+  const se=()=>{const k=ue();return k&1?(k+1)/2:-(k/2)};
+  const prof=bits(8);bits(8);bits(8);ue();
+  let chroma=1,bdl=8,bdc=8;
+  if([100,110,122,244,44,83,86,118,128,138,139,134,135].includes(prof)){
+    chroma=ue();if(chroma===3)bit();bdl=ue()+8;bdc=ue()+8;bit();
+    if(bit()){const n=chroma!==3?8:12;for(let i=0;i<n;i++){if(bit()){let last=8,next=8;const sz=i<6?16:64;for(let j=0;j<sz;j++){if(next!==0)next=(last+se()+256)%256;if(next!==0)last=next}}}}
+  }
+  ue();
+  const poc=ue();
+  if(poc===0)ue();else if(poc===1){bit();se();se();const n=ue();for(let i=0;i<n;i++)se()}
+  ue();bit();
+  const w=ue()+1,h=ue()+1,fm=bit();
+  if(!fm)bit();
+  bit();
+  let cl=0,cr=0,ct=0,cb=0;
+  if(bit()){cl=ue();cr=ue();ct=ue();cb=ue()}
+  const cx=chroma===0||chroma===3?1:2,cy=(chroma===1?2:1)*(2-fm);
+  return{prof,chroma,bdl,bdc,width:w*16-(cl+cr)*cx,height:(2-fm)*h*16-(ct+cb)*cy};
+}
+
+// Separa un fragmento TS en cuadros de video y bloques de audio (PES).
+function demux(b){
+  const pk=detectPkt(b);
+  if(!pk)throw new Error('no parece MPEG-TS (revisa que no estén cifrados)');
+  const pids=new Map(),out={v:[],a:[]};
+  let vPid=-1,aPid=-1;
+  const flush=s=>{
+    if(s.chunks.length)out[s.kind].push({pts:s.pts,dts:s.dts,data:cat(s.chunks)});
+    s.chunks=[];
+  };
+  for(let o=pk.off;o+188<=b.length;o+=pk.size){
+    if(b[o]!==0x47)continue;
+    const pid=((b[o+1]&0x1F)<<8)|b[o+2],afc=(b[o+3]>>4)&3;
+    let p=o+4;
+    if(afc&2)p+=1+b[p];
+    if(!(afc&1)||p>=o+188)continue;
+    let s=pids.get(pid);
+    if((b[o+1]&0x40)&&b[p]===0&&b[p+1]===0&&b[p+2]===1){
+      const sid=b[p+3],isV=sid>=0xE0&&sid<=0xEF,isA=sid>=0xC0&&sid<=0xDF;
+      if(!isV&&!isA)continue;
+      if(isV&&vPid<0)vPid=pid;
+      if(isA&&aPid<0)aPid=pid;
+      if(pid!==vPid&&pid!==aPid)continue;
+      if(!s){s={kind:isV?'v':'a',chunks:[],pts:NaN,dts:NaN};pids.set(pid,s)}
+      flush(s);
+      const fl=b[p+7]>>6;
+      if(fl>=2){s.pts=rdTs(b,p+9);s.dts=fl===3?rdTs(b,p+14):s.pts}
+      const st=p+9+b[p+8];
+      if(st<o+188)s.chunks.push(b.subarray(st,o+188));
+    }else if(s){
+      s.chunks.push(b.subarray(p,o+188));
+    }
+  }
+  for(const s of pids.values())flush(s);
+  return out;
+}
+
+// Annex B (00 00 01) -> AVCC (largo de 4 bytes). Guarda SPS/PPS para el avcC.
+function annexB(m,data){
+  const n=data.length,nals=[];
+  let start=-1;
+  for(let i=0;i+2<n;i++){
+    if(data[i]===0&&data[i+1]===0&&data[i+2]===1){
+      if(start>=0)nals.push([start,i]);
+      start=i+3;i+=2;
+    }
+  }
+  if(start>=0)nals.push([start,n]);
+  let total=0,key=false,vcl=false;
+  const keep=[];
+  for(let [s,e] of nals){
+    while(e>s&&data[e-1]===0)e--;
+    if(e<=s)continue;
+    const t=data[s]&31;
+    if(t===7){if(!m.sps)m.sps=data.slice(s,e);continue}
+    if(t===8){if(!m.pps)m.pps=data.slice(s,e);continue}
+    if(t===9||t===12)continue;
+    if(t===5)key=true;
+    if(t>=1&&t<=5)vcl=true;
+    keep.push([s,e]);total+=4+e-s;
+  }
+  if(!vcl)return null;
+  const o=new Uint8Array(total);
+  let p=0;
+  for(const [s,e] of keep){
+    const l=e-s;
+    o[p]=(l>>>24)&255;o[p+1]=(l>>>16)&255;o[p+2]=(l>>>8)&255;o[p+3]=l&255;
+    o.set(data.subarray(s,e),p+4);p+=4+l;
+  }
+  return{out:o,key};
+}
+
+// Quita las cabeceras ADTS y deja los cuadros AAC crudos.
+function adts(data){
+  const fr=[];let hdr=null,i=0;
+  while(i+7<=data.length){
+    if(data[i]!==0xFF||(data[i+1]&0xF0)!==0xF0){i++;continue}
+    const hl=(data[i+1]&1)?7:9;
+    const len=((data[i+3]&3)<<11)|(data[i+4]<<3)|(data[i+5]>>5);
+    if(len<hl||i+len>data.length)break;
+    if(!hdr)hdr={obj:((data[i+2]>>6)&3)+1,sfi:(data[i+2]>>2)&15,ch:((data[i+2]&1)<<2)|(data[i+3]>>6)};
+    fr.push(data.subarray(i+hl,i+len));
+    i+=len;
+  }
+  return{fr,hdr};
+}
+
+function newMuxer(){return{v:[],a:[],vch:[],ach:[],off:0,parts:[],sps:null,pps:null,hdr:null}}
+function addFile(m,b){
+  const d=demux(b);
+  const vp=[],ap=[];
+  let vn=0,an=0,vb=0,ab=0,lastPts=NaN;
+  for(const au of d.v){
+    const r=annexB(m,au.data);
+    if(!r)continue;
+    const pts=isNaN(au.pts)?lastPts:au.pts,dts=isNaN(au.dts)?pts:au.dts;
+    lastPts=pts;
+    m.v.push({size:r.out.length,dts,pts,key:r.key});
+    vp.push(r.out);vn++;vb+=r.out.length;
+  }
+  for(const pes of d.a){
+    const r=adts(pes.data);
+    if(!m.hdr&&r.hdr)m.hdr=r.hdr;
+    r.fr.forEach((f,k)=>{m.a.push({size:f.length,pts:pes.pts,k});ap.push(f);an++;ab+=f.length});
+  }
+  if(vn){m.vch.push({off:m.off,n:vn});m.parts.push(new Blob(vp));m.off+=vb}
+  if(an){m.ach.push({off:m.off,n:an});m.parts.push(new Blob(ap));m.off+=ab}
+}
+
+function finishMp4(m){
+  if(!m.v.length)throw new Error('no se encontró video H.264 en los fragmentos');
+  if(!m.sps||!m.pps)throw new Error('no se encontró la configuración del video (SPS/PPS)');
+  const info=spsInfo(m.sps);
+  const hasA=m.a.length>0&&m.hdr;
+  const sr=hasA?SRATES[m.hdr.sfi]||48000:48000;
+  const v=m.v,a=m.a;
+  // Tiempos del video (escala 90000)
+  const T0=hasA&&!isNaN(a[0].pts)?Math.min(v[0].pts,a[0].pts):v[0].pts;
+  const vd=[],cts=[];
+  for(let i=0;i<v.length;i++){
+    const nx=i+1<v.length?v[i+1].dts-v[i].dts:(i>0?vd[i-1]:3750);
+    vd.push(Math.max(0,Math.round(nx)));
+    cts.push(Math.max(0,Math.round(v[i].pts-v[i].dts)));
+  }
+  const vDur=vd.reduce((x,y)=>x+y,0);
+  // Tiempos del audio (escala = frecuencia de muestreo)
+  const at=[];
+  if(hasA){
+    const p0=a[0].pts;
+    for(let i=0;i<a.length;i++){
+      if(i===0){at.push(0);continue}
+      const exp=at[i-1]+1024;
+      if(a[i].k===0&&!isNaN(a[i].pts)){
+        const act=Math.round((a[i].pts-p0)*sr/90000);
+        at.push(Math.abs(act-exp)>2?act:exp);
+      }else at.push(exp);
+    }
+  }
+  const ad=at.map((t,i)=>i+1<at.length?Math.max(0,at[i+1]-t):1024);
+  const aDur=ad.reduce((x,y)=>x+y,0);
+  const aDur90=Math.round(aDur*90000/sr);
+  const vEd=Math.max(0,Math.round(v[0].pts-T0)),cts0=cts[0];
+  const aEd=hasA&&!isNaN(a[0].pts)?Math.max(0,Math.round(a[0].pts-T0)):0;
+  const vSeg=vDur,vMovie=vEd+vSeg,aMovie=aEd+aDur90;
+  const movieDur=Math.max(vMovie,hasA?aMovie:0);
+
+  const stsc=ch=>{const e=[];ch.forEach((c,i)=>{if(!e.length||e[e.length-1][1]!==c.n)e.push([i+1,c.n,1])});return fbox('stsc',0,U32(e.length),words(e.flat()))};
+  const stts=d=>{const e=rle(d);return fbox('stts',0,U32(e.length),words(e.flat()))};
+  const stsz=s=>fbox('stsz',0,U32(0),U32(s.length),words(s.map(x=>x.size)));
+  const elst=(ed,seg,mt)=>{
+    const e=[];
+    if(ed>0)e.push([ed,-1]);
+    e.push([seg,mt]);
+    return box('edts',fbox('elst',0,U32(e.length),...e.map(([d,t])=>cat([U32(d),U32(t>>>0),U32(0x10000)]))));
+  };
+  const hdlr=(t,n)=>fbox('hdlr',0,U32(0),STR(t),Z(12),STR(n+'\0'));
+  const dinf=box('dinf',fbox('dref',0,U32(1),fbox('url ',1)));
+  const mdhd=(ts,dur)=>fbox('mdhd',0,U32(0),U32(0),U32(ts),U32(dur),U16(0x55C4),U16(0));
+  const tkhd=(id,dur,vol,w,h)=>fbox('tkhd',3,U32(0),U32(0),U32(id),Z(4),U32(dur),Z(8),U16(0),U16(0),U16(vol),Z(2),MAT,U32(w*65536),U32(h*65536));
+
+  const sps=m.sps,pps=m.pps;
+  const hp=[100,110,122,144].includes(sps[1])?[new Uint8Array([0xFC|info.chroma,0xF8|(info.bdl-8),0xF8|(info.bdc-8),0])]:[];
+  const avcC=box('avcC',new Uint8Array([1,sps[1],sps[2],sps[3],0xFF,0xE1]),U16(sps.length),sps,new Uint8Array([1]),U16(pps.length),pps,...hp);
+  const avc1=box('avc1',Z(6),U16(1),Z(16),U16(info.width),U16(info.height),U32(0x480000),U32(0x480000),Z(4),U16(1),Z(32),U16(0x18),U16(0xFFFF),avcC);
+  const ctE=rle(cts);
+  const keys=[];v.forEach((s,i)=>{if(s.key)keys.push(i+1)});
+  if(!keys.length)keys.push(1);
+
+  let asc=null,mp4a=null;
+  if(hasA){
+    const x=(m.hdr.obj<<11)|(m.hdr.sfi<<7)|((m.hdr.ch||2)<<3);
+    asc=new Uint8Array([x>>8,x&255]);
+    const esds=fbox('esds',0,new Uint8Array([3,25,0,0,0,4,17,0x40,0x15]),Z(11),new Uint8Array([5,2]),asc,new Uint8Array([6,1,2]));
+    mp4a=box('mp4a',Z(6),U16(1),Z(8),U16(m.hdr.ch||2),U16(16),U16(0),U16(0),U32(Math.min(sr,65535)*65536),esds);
+  }
+
+  const build=base=>{
+    const vstbl=box('stbl',fbox('stsd',0,U32(1),avc1),stts(vd),
+      fbox('ctts',0,U32(ctE.length),words(ctE.flat())),
+      fbox('stss',0,U32(keys.length),words(keys)),
+      stsc(m.vch),stsz(v),fbox('stco',0,U32(m.vch.length),words(m.vch.map(c=>c.off+base))));
+    const vtrak=box('trak',tkhd(1,vMovie,0,info.width,info.height),elst(vEd,vSeg,cts0),
+      box('mdia',mdhd(90000,vDur),hdlr('vide','VideoHandler'),
+        box('minf',fbox('vmhd',1,Z(8)),dinf,vstbl)));
+    let atrak=new Uint8Array(0);
+    if(hasA){
+      const astbl=box('stbl',fbox('stsd',0,U32(1),mp4a),stts(ad),stsc(m.ach),stsz(a),
+        fbox('stco',0,U32(m.ach.length),words(m.ach.map(c=>c.off+base))));
+      atrak=box('trak',tkhd(2,aMovie,0x100,0,0),elst(aEd,aDur90,0),
+        box('mdia',mdhd(sr,aDur),hdlr('soun','SoundHandler'),
+          box('minf',fbox('smhd',0,Z(4)),dinf,astbl)));
+    }
+    return box('moov',fbox('mvhd',0,U32(0),U32(0),U32(90000),U32(movieDur),U32(0x10000),U16(0x100),Z(10),MAT,Z(24),U32(3)),vtrak,atrak);
+  };
+
+  const ftyp=box('ftyp',STR('isom'),U32(512),STR('isom'),STR('iso2'),STR('avc1'),STR('mp41'));
+  const moovLen=build(0).length;
+  const base=ftyp.length+moovLen+8;
+  if(base+m.off>=4294967295)throw new Error('la película es demasiado grande para un MP4 simple (más de 4 GB); usa el .ts');
+  const moov=build(base);
+  return new Blob([ftyp,moov,U32(m.off+8),STR('mdat'),...m.parts],{type:'video/mp4'});
+}
+// </mp4>
+
 const $=id=>document.getElementById(id);
 let files=[];
 const log=t=>{$('log').textContent+=t+'\n';$('log').scrollTop=1e9};
@@ -182,23 +427,16 @@ $('raw').onclick=async()=>{
 $('go').onclick=async()=>{
   reset();nFix=0;
   try{
-    if(typeof muxjs==='undefined')throw new Error('No se descargó la librería mux.js. Revisa la conexión y recarga.');
-    const tx=new muxjs.mp4.Transmuxer({keepOriginalTimestamps:true});
-    const parts=[];let gotInit=false;
-    tx.on('data',s=>{
-      if(!gotInit){parts.push(s.initSegment);gotInit=true}
-      parts.push(s.data);
-    });
-    const rt=newRetimer();
+    const rt=newRetimer(),mx=newMuxer();
     for(let i=0;i<files.length;i++){
       if(i%10===0)log('Procesando '+(i+1)+'/'+files.length+'...');
-      tx.push(await prep(rt,i));
-      tx.flush();
+      const buf=await prep(rt,i);
+      try{addFile(mx,buf)}catch(e){throw new Error(files[i].name+': '+e.message)}
       $('p').value=((i+1)/files.length)*100;
     }
     log('Fragmentos con tiempos corregidos: '+nFix+' de '+files.length);
-    if(!parts.length)throw new Error('No se generó video. Los fragmentos podrían estar cifrados o en otro formato.');
-    done(new Blob(parts,{type:'video/mp4'}),'pelicula_completa.mp4');
+    log('Armando el MP4...');
+    done(finishMp4(mx),'pelicula_completa.mp4');
   }catch(err){
     log('Error: '+((err&&err.message)||String(err)));
   }
