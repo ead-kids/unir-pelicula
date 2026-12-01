@@ -24,14 +24,114 @@ a#dl{display:none;background:#16a34a;color:#fff;padding:14px;border-radius:10px;
 <label class="btn" for="f">1. Elegir fragmentos</label>
 <input id="f" type="file" multiple>
 <div class="card" id="lista">Aún no hay archivos.</div>
-<button id="raw" disabled>2. Unir sin tocar (.ts, sin pérdida)</button>
-<button id="go" class="sec" disabled>2b. Convertir a MP4 (sin recomprimir)</button>
+<button id="raw" disabled>2. Unir sin saltos (.ts, sin recomprimir)</button>
+<button id="go" class="sec" disabled>2b. Unir y convertir a MP4 (sin recomprimir)</button>
 <progress id="p" value="0" max="100"></progress>
 <div class="card" id="log"></div>
 <a id="dl">Descargar</a>
 
 <script src="https://cdn.jsdelivr.net/npm/mux.js@6.3.0/dist/mux.min.js"></script>
 <script>
+// <retime>
+// Reajusta los tiempos (PTS/DTS/PCR) de cada fragmento MPEG-TS para que
+// queden seguidos, igual que hace el "concat" de FFmpeg con -c copy.
+// No toca el video ni el audio: solo los relojes y los contadores.
+const TS_MOD=8589934592; // 2^33
+const TOL=22500;         // 0.25 s a 90 kHz
+const md=t=>((t%TS_MOD)+TS_MOD)%TS_MOD;
+function detectPkt(b){
+  for(const [size,off] of [[188,0],[192,4],[204,0]]){
+    if(b.length>=size*3&&b[off]===0x47&&b[off+size]===0x47&&b[off+2*size]===0x47)return{size,off};
+  }
+  return null;
+}
+function rdTs(b,p){return (b[p]&0x0E)*536870912+b[p+1]*4194304+(b[p+2]&0xFE)*16384+b[p+3]*128+(b[p+4]>>1)}
+function wrTs(b,p,t){
+  t=md(t);
+  b[p]=(b[p]&0xF0)|((Math.floor(t/1073741824)%8)<<1)|1;
+  b[p+1]=Math.floor(t/4194304)%256;
+  b[p+2]=((Math.floor(t/32768)%128)<<1)|1;
+  b[p+3]=Math.floor(t/128)%256;
+  b[p+4]=((t%128)<<1)|1;
+}
+// delta===null: solo medir. Si no: reescribir sumando delta.
+function walk(b,pk,st,delta){
+  const rw=delta!==null;
+  for(let o=pk.off;o+188<=b.length;o+=pk.size){
+    if(b[o]!==0x47)continue;
+    const pid=((b[o+1]&0x1F)<<8)|b[o+2];
+    const afc=(b[o+3]>>4)&3;
+    let p=o+4;
+    if(rw&&pid!==0x1FFF){
+      const last=st.cc.get(pid);
+      if(afc&1){
+        const c=last===undefined?(b[o+3]&15):((last+1)&15);
+        b[o+3]=(b[o+3]&0xF0)|c;st.cc.set(pid,c);
+      }else if(last!==undefined){
+        b[o+3]=(b[o+3]&0xF0)|last;
+      }
+    }
+    if(afc&2){
+      const al=b[p];
+      if(rw&&al>=7&&(b[p+1]&0x10)){
+        const q=p+2;
+        const base=md(b[q]*33554432+b[q+1]*131072+b[q+2]*512+b[q+3]*2+(b[q+4]>>7)+delta);
+        const ext=b[q+4]&1;
+        b[q]=Math.floor(base/33554432)%256;
+        b[q+1]=Math.floor(base/131072)%256;
+        b[q+2]=Math.floor(base/512)%256;
+        b[q+3]=Math.floor(base/2)%256;
+        b[q+4]=((base%2)<<7)|(b[q+4]&0x7E)|ext;
+      }
+      p+=1+al;
+    }
+    if(!(afc&1)||!(b[o+1]&0x40))continue;
+    if(p+14>o+188)continue;
+    if(b[p]!==0||b[p+1]!==0||b[p+2]!==1)continue;
+    const sid=b[p+3];
+    if(sid===0xBC||sid===0xBE||sid===0xBF||sid===0xF0||sid===0xF1||sid===0xF2||sid===0xF8||sid===0xFF)continue;
+    const fl=b[p+7]>>6;
+    if(fl<2)continue;
+    const hasDts=fl===3&&p+19<=o+188;
+    if(rw){
+      wrTs(b,p+9,rdTs(b,p+9)+delta);
+      if(hasDts)wrTs(b,p+14,rdTs(b,p+14)+delta);
+      continue;
+    }
+    const isV=sid>=0xE0&&sid<=0xEF,isA=sid>=0xC0&&sid<=0xDF;
+    if(!isV&&!isA)continue;
+    const pts=rdTs(b,p+9);
+    let s=st.pid.get(pid);
+    if(!s){s={v:isV,n:0,min:Infinity,max:-Infinity};st.pid.set(pid,s)}
+    s.n++;if(pts<s.min)s.min=pts;if(pts>s.max)s.max=pts;
+  }
+}
+function newRetimer(){return{cc:new Map(),delta:0,prevEnd:null}}
+// Modifica b en el sitio. Devuelve {fixed, gap} (gap en segundos).
+function retime(rt,b){
+  const pk=detectPkt(b);
+  if(!pk)throw new Error('no parece MPEG-TS (revisa que no estén cifrados)');
+  const sc={pid:new Map()};
+  walk(b,pk,sc,null);
+  let ref=null;
+  for(const s of sc.pid.values()){
+    if(s.n&&s.v&&(!ref||!ref.v||s.n>ref.n))ref=s;
+  }
+  if(!ref)for(const s of sc.pid.values()){if(s.n&&(!ref||s.n>ref.n))ref=s}
+  let fixed=false,gap=0;
+  if(ref){
+    const dur=ref.n>1?(ref.max-ref.min)/(ref.n-1):0;
+    if(rt.prevEnd!==null){
+      const g=(ref.min+rt.delta)-rt.prevEnd;
+      if(Math.abs(g)>TOL){rt.delta-=g;fixed=true;gap=g/90000}
+    }
+    rt.prevEnd=ref.max+dur+rt.delta;
+  }
+  walk(b,pk,rt,rt.delta);
+  return{fixed,gap};
+}
+// </retime>
+
 const $=id=>document.getElementById(id);
 let files=[];
 const log=t=>{$('log').textContent+=t+'\n';$('log').scrollTop=1e9};
@@ -51,20 +151,36 @@ $('f').onchange=e=>{
   busy(!files.length);
 };
 
-// Opción A: pegar los bytes tal cual, sin procesar nada
-$('raw').onclick=()=>{
-  reset();
+// Lee un fragmento, le arregla los tiempos y avisa si hizo falta.
+let nFix=0;
+async function prep(rt,i){
+  const buf=new Uint8Array(await files[i].arrayBuffer());
+  let r;
+  try{r=retime(rt,buf)}catch(e){throw new Error(files[i].name+': '+e.message)}
+  if(r.fixed){nFix++;if(nFix<=5)log('  · '+files[i].name+': tiempos corregidos ('+r.gap.toFixed(1)+' s)')}
+  return buf;
+}
+
+// Opción A: unir en .ts con los tiempos corregidos (no se recomprime nada)
+$('raw').onclick=async()=>{
+  reset();nFix=0;
   try{
-    log('Uniendo '+files.length+' fragmentos tal cual...');
-    $('p').value=100;
-    done(new Blob(files,{type:'video/mp2t'}),'pelicula_completa.ts');
+    const rt=newRetimer(),parts=[];
+    for(let i=0;i<files.length;i++){
+      if(i%10===0)log('Procesando '+(i+1)+'/'+files.length+'...');
+      parts.push(new Blob([await prep(rt,i)]));
+      $('p').value=((i+1)/files.length)*100;
+    }
+    if(nFix>5)log('  · ...y '+(nFix-5)+' fragmentos más con tiempos corregidos');
+    log('Fragmentos con tiempos corregidos: '+nFix+' de '+files.length);
+    done(new Blob(parts,{type:'video/mp2t'}),'pelicula_completa.ts');
   }catch(err){log('Error: '+((err&&err.message)||String(err)))}
   busy(false);
 };
 
-// Opción B: cambiar el contenedor TS -> MP4 (no recomprime el video)
+// Opción B: lo mismo, pero cambiando el contenedor TS -> MP4 (sin recomprimir)
 $('go').onclick=async()=>{
-  reset();
+  reset();nFix=0;
   try{
     if(typeof muxjs==='undefined')throw new Error('No se descargó la librería mux.js. Revisa la conexión y recarga.');
     const tx=new muxjs.mp4.Transmuxer({keepOriginalTimestamps:true});
@@ -73,14 +189,14 @@ $('go').onclick=async()=>{
       if(!gotInit){parts.push(s.initSegment);gotInit=true}
       parts.push(s.data);
     });
+    const rt=newRetimer();
     for(let i=0;i<files.length;i++){
-      log('Procesando '+files[i].name+' ('+(i+1)+'/'+files.length+')');
-      const buf=new Uint8Array(await files[i].arrayBuffer());
-      if(i===0&&buf[0]!==0x47)throw new Error('Los fragmentos no parecen ser MPEG-TS (el primer byte no es 0x47). Usa la opción 2 para unirlos tal cual.');
-      tx.push(buf);
+      if(i%10===0)log('Procesando '+(i+1)+'/'+files.length+'...');
+      tx.push(await prep(rt,i));
       tx.flush();
       $('p').value=((i+1)/files.length)*100;
     }
+    log('Fragmentos con tiempos corregidos: '+nFix+' de '+files.length);
     if(!parts.length)throw new Error('No se generó video. Los fragmentos podrían estar cifrados o en otro formato.');
     done(new Blob(parts,{type:'video/mp4'}),'pelicula_completa.mp4');
   }catch(err){
