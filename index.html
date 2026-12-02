@@ -511,13 +511,61 @@ function addMp4(m,b,off){
   }
   return len;
 }
+// Agrega un fragmento MPEG-TS dentro de una unión de MP4: lo coloca justo donde
+// termina lo anterior (recalcula sus tiempos desde cero) y copia video y audio.
+function addTs(m,b,off){
+  const d=demux(b),vs=[];
+  for(const au of d.v){const r=annexB(m,au.data);if(r)vs.push({au,r})}
+  if(!vs.length)throw new Error('no se encontró video H.264 en este fragmento');
+  const aps=[];
+  for(const pes of d.a){const r=adts(pes.data);if(!m.hdr&&r.hdr)m.hdr=r.hdr;if(r.fr.length)aps.push({pts:pes.pts,fr:r.fr})}
+  const dt0=isNaN(vs[0].au.dts)?vs[0].au.pts:vs[0].au.dts;
+  let base=dt0;
+  const aPts0=aps.length?aps[0].pts:NaN;
+  if(!isNaN(aPts0)&&aPts0<base)base=aPts0;
+  const sh=off-base;
+  let vb=0,ab=0,lastPts=NaN,firstD=NaN,lastD=NaN;
+  const vp=[],ap=[];
+  for(const x of vs){
+    const au=x.au;
+    const pts=isNaN(au.pts)?lastPts:au.pts,dts=isNaN(au.dts)?pts:au.dts;
+    lastPts=pts;
+    if(isNaN(firstD))firstD=dts;
+    lastD=dts;
+    m.v.push({size:x.r.out.length,dts:dts+sh,pts:pts+sh,key:x.r.key});
+    vp.push(x.r.out);vb+=x.r.out.length;
+  }
+  m.vch.push({off:m.off,n:vs.length});m.parts.push(new Blob(vp));m.off+=vb;
+  const durV=vs.length>1?(lastD-firstD)/(vs.length-1):3600;
+  let end=lastD+durV+sh;
+  if(aps.length){
+    let nf=0;
+    for(const pe of aps){
+      pe.fr.forEach((f,k)=>{m.a.push({size:f.length,pts:pe.pts+sh,k});ap.push(f);ab+=f.length;nf++});
+    }
+    m.ach.push({off:m.off,n:nf});m.parts.push(new Blob(ap));m.off+=ab;
+    const sr=m.hdr?SRATES[m.hdr.sfi]||48000:48000;
+    if(!isNaN(aPts0))end=Math.max(end,aPts0+sh+nf*1024*90000/sr);
+  }
+  return Math.max(1,Math.round(end-off));
+}
+// Decide qué es cada archivo (MP4 completo o fragmento TS) y lo agrega.
+function addAny(m,buf,off){
+  if(buf[4]===0x66&&buf[5]===0x74&&buf[6]===0x79&&buf[7]===0x70)return {len:addMp4(m,buf,off),ts:false};
+  if(detectPkt(buf))return {len:addTs(m,buf,off),ts:true};
+  return addMp4(m,buf,off)&&null;
+}
 async function runMp4(){
-  const mx=newMuxer();let off=0;
+  const mx=newMuxer();let off=0,nTs=0;
   log('Los archivos son MP4 completos: se unen uno tras otro, sin recomprimir.');
   for(let i=0;i<files.length;i++){
     if(i%5===0)log('Procesando '+(i+1)+'/'+files.length+'...');
     const buf=new Uint8Array(await files[i].arrayBuffer());
-    try{off+=addMp4(mx,buf,off)}catch(e){throw new Error(files[i].name+': '+e.message)}
+    try{
+      const r=addAny(mx,buf,off);
+      off+=r.len;
+      if(r.ts&&++nTs<=3)log('  · '+files[i].name+': es un fragmento MPEG-TS, se une igual');
+    }catch(e){throw new Error(files[i].name+': '+e.message)}
     $('p').value=((i+1)/files.length)*100;
   }
   log('Armando el MP4...');
