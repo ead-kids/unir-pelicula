@@ -410,8 +410,12 @@ function esdsAsc(b,s){
 }
 function parseMp4(b){
   const dv=new DataView(b.buffer,b.byteOffset,b.byteLength);
-  const moov=boxes(b,0,b.length).find(x=>x.t==='moov');
-  if(!moov)throw new Error('no se encontró el índice (moov) del MP4');
+  const top=boxes(b,0,b.length);
+  const moov=top.find(x=>x.t==='moov');
+  if(!moov){
+    const hex=[...b.subarray(0,24)].map(x=>x.toString(16).padStart(2,'0')).join(' ');
+    throw new Error('no se encontró el índice (moov) del MP4.\nTamaño: '+b.length+' bytes\nCajas: '+(top.map(x=>x.t+'('+(x.e-x.s)+')').join(' ')||'ninguna')+'\nPrimeros bytes: '+hex);
+  }
   const tr={};
   for(const trak of boxes(b,moov.s,moov.e).filter(x=>x.t==='trak')){
     const mdia=boxes(b,trak.s,trak.e).find(x=>x.t==='mdia');
