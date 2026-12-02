@@ -38,9 +38,14 @@ a#dl{display:none;background:#16a34a;color:#fff;padding:14px;border-radius:10px;
 const TS_MOD=8589934592; // 2^33
 const TOL=22500;         // 0.25 s a 90 kHz
 const md=t=>((t%TS_MOD)+TS_MOD)%TS_MOD;
+// Busca dónde empieza el MPEG-TS: un 0x47 que se repita cada 188 bytes
+// (o 192/204). Salta bytes de relleno al inicio del archivo si los hay.
 function detectPkt(b){
-  for(const [size,off] of [[188,0],[192,4],[204,0]]){
-    if(b.length>=size*3&&b[off]===0x47&&b[off+size]===0x47&&b[off+2*size]===0x47)return{size,off};
+  const lim=Math.min(b.length,65536);
+  for(const size of [188,192,204]){
+    for(let i=0;i<lim&&i+4*size<=b.length;i++){
+      if(b[i]===0x47&&b[i+size]===0x47&&b[i+2*size]===0x47&&b[i+3*size]===0x47)return{size,off:i};
+    }
   }
   return null;
 }
@@ -400,10 +405,17 @@ $('f').onchange=e=>{
 let nFix=0;
 async function prep(rt,i){
   const buf=new Uint8Array(await files[i].arrayBuffer());
+  const pk=detectPkt(buf);
+  if(!pk){
+    const hex=[...buf.subarray(0,32)].map(x=>x.toString(16).padStart(2,'0')).join(' ');
+    throw new Error(files[i].name+': no parece MPEG-TS.\nTamaño: '+buf.length+' bytes\nPrimeros bytes: '+hex);
+  }
+  if(i===0||pk.off>0||pk.size!==188)log('  · '+files[i].name+': TS de '+pk.size+' bytes, empieza en el byte '+pk.off);
   let r;
   try{r=retime(rt,buf)}catch(e){throw new Error(files[i].name+': '+e.message)}
   if(r.fixed){nFix++;if(nFix<=5)log('  · '+files[i].name+': tiempos corregidos ('+r.gap.toFixed(1)+' s)')}
-  return buf;
+  // Quita el relleno inicial (así el .ts queda limpio)
+  return pk.off>0&&pk.size===188?buf.subarray(pk.off):buf;
 }
 
 // Opción A: unir en .ts con los tiempos corregidos (no se recomprime nada)
