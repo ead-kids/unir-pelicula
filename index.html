@@ -382,6 +382,145 @@ function finishMp4(m){
 }
 // </mp4>
 
+// <mp4in>
+// Une archivos que por dentro son MP4 completos (H.264 + AAC), uno tras otro,
+// sin recomprimir. Cada archivo se coloca justo donde termina el anterior para
+// que el audio siga coincidiendo con el video.
+const isMp4=async f=>{const h=new Uint8Array(await f.slice(0,12).arrayBuffer());return h[4]===0x66&&h[5]===0x74&&h[6]===0x79&&h[7]===0x70};
+function boxes(b,s,e){
+  const dv=new DataView(b.buffer,b.byteOffset,b.byteLength),out=[];
+  while(s+8<=e){
+    let sz=dv.getUint32(s),hd=8;
+    const t=String.fromCharCode(b[s+4],b[s+5],b[s+6],b[s+7]);
+    if(sz===1){sz=dv.getUint32(s+8)*4294967296+dv.getUint32(s+12);hd=16}
+    else if(sz===0)sz=e-s;
+    if(sz<hd)break;
+    out.push({t,s:s+hd,e:Math.min(s+sz,e)});
+    s+=sz;
+  }
+  return out;
+}
+function esdsAsc(b,s){
+  let p=s+4;
+  const rd=()=>{let l=0,c;do{c=b[p++];l=(l<<7)|(c&127)}while(c&128);return l};
+  if(b[p]===3){p++;rd();p+=2;const f=b[p++];if(f&0x80)p+=2;if(f&0x40)p+=1+b[p];if(f&0x20)p+=2}
+  if(b[p]===4){p++;rd();p+=13}
+  if(b[p]===5){p++;const l=rd();return b.subarray(p,p+l)}
+  return null;
+}
+function parseMp4(b){
+  const dv=new DataView(b.buffer,b.byteOffset,b.byteLength);
+  const moov=boxes(b,0,b.length).find(x=>x.t==='moov');
+  if(!moov)throw new Error('no se encontró el índice (moov) del MP4');
+  const tr={};
+  for(const trak of boxes(b,moov.s,moov.e).filter(x=>x.t==='trak')){
+    const mdia=boxes(b,trak.s,trak.e).find(x=>x.t==='mdia');
+    if(!mdia)continue;
+    const mdb=boxes(b,mdia.s,mdia.e);
+    const hd=mdb.find(x=>x.t==='hdlr'),mh=mdb.find(x=>x.t==='mdhd'),mi=mdb.find(x=>x.t==='minf');
+    if(!hd||!mh||!mi)continue;
+    const kind=String.fromCharCode(b[hd.s+8],b[hd.s+9],b[hd.s+10],b[hd.s+11]);
+    if((kind!=='vide'&&kind!=='soun')||tr[kind])continue;
+    const ts=dv.getUint32(mh.s+(b[mh.s]===1?20:12));
+    const stb=boxes(b,mi.s,mi.e).find(x=>x.t==='stbl');
+    if(!stb)continue;
+    const sb=boxes(b,stb.s,stb.e),g=t=>sb.find(x=>x.t===t);
+    const szB=g('stsz'),scB=g('stsc'),coB=g('stco')||g('co64'),ttB=g('stts'),sdB=g('stsd');
+    if(!szB||!scB||!coB||!ttB||!sdB)continue;
+    const n=dv.getUint32(szB.s+8),fixed=dv.getUint32(szB.s+4);
+    const sizes=new Array(n);
+    for(let i=0;i<n;i++)sizes[i]=fixed||dv.getUint32(szB.s+12+4*i);
+    const nsc=dv.getUint32(scB.s+4),sc=[];
+    for(let i=0;i<nsc;i++)sc.push([dv.getUint32(scB.s+8+12*i),dv.getUint32(scB.s+12+12*i)]);
+    const nco=dv.getUint32(coB.s+4),is64=coB.t==='co64',co=[];
+    for(let i=0;i<nco;i++)co.push(is64?dv.getUint32(coB.s+8+8*i)*4294967296+dv.getUint32(coB.s+12+8*i):dv.getUint32(coB.s+8+4*i));
+    const off=new Array(n);
+    let si=0,ei=0;
+    for(let ci=0;ci<co.length&&si<n;ci++){
+      while(ei+1<sc.length&&sc[ei+1][0]<=ci+1)ei++;
+      let o=co[ci];
+      for(let k=0;k<sc[ei][1]&&si<n;k++){off[si]=o;o+=sizes[si];si++}
+    }
+    const dts=new Array(n);
+    let t=0,idx=0;
+    const nt=dv.getUint32(ttB.s+4);
+    for(let i=0;i<nt;i++){
+      const c=dv.getUint32(ttB.s+8+8*i),d=dv.getUint32(ttB.s+12+8*i);
+      for(let k=0;k<c&&idx<n;k++){dts[idx++]=t;t+=d}
+    }
+    const dur=t;
+    const cts=new Array(n).fill(0),ctB=g('ctts');
+    if(ctB){
+      let ix=0;const nc=dv.getUint32(ctB.s+4);
+      for(let i=0;i<nc;i++){
+        const c=dv.getUint32(ctB.s+8+8*i),d=dv.getInt32(ctB.s+12+8*i);
+        for(let k=0;k<c&&ix<n;k++)cts[ix++]=d;
+      }
+    }
+    let sync=null;const ssB=g('stss');
+    if(ssB){sync=new Set();const ns=dv.getUint32(ssB.s+4);for(let i=0;i<ns;i++)sync.add(dv.getUint32(ssB.s+8+4*i))}
+    const es=sdB.s+8,et=String.fromCharCode(b[es+4],b[es+5],b[es+6],b[es+7]),ee=es+dv.getUint32(es);
+    const r={ts,n,sizes,off,dts,cts,sync,dur};
+    if(kind==='vide'){
+      if(et!=='avc1'&&et!=='avc3')throw new Error('el video no es H.264 ('+et+')');
+      const av=boxes(b,es+86,ee).find(x=>x.t==='avcC');
+      if(!av)throw new Error('no se encontró la configuración del video (avcC)');
+      if((b[av.s+4]&3)!==3)throw new Error('formato de video no soportado');
+      let p=av.s+6;
+      const l1=(b[p]<<8)|b[p+1];r.sps=b.slice(p+2,p+2+l1);p+=2+l1;
+      p++;
+      const l2=(b[p]<<8)|b[p+1];r.pps=b.slice(p+2,p+2+l2);
+    }else{
+      if(et!=='mp4a')throw new Error('el audio no es AAC ('+et+')');
+      const es2=boxes(b,es+36,ee).find(x=>x.t==='esds');
+      const a=es2?esdsAsc(b,es2.s):null;
+      if(!a)throw new Error('no se encontró la configuración del audio');
+      r.hdr={obj:a[0]>>3,sfi:((a[0]&7)<<1)|(a[1]>>7),ch:(a[1]>>3)&15};
+    }
+    tr[kind]=r;
+  }
+  return tr;
+}
+// Agrega un MP4 completo al armador. off = dónde empieza (reloj de 90 kHz).
+// Devuelve cuánto dura, para saber dónde empieza el siguiente.
+function addMp4(m,b,off){
+  const t=parseMp4(b),V=t.vide,A=t.soun;
+  if(!V||!V.n)throw new Error('no tiene video. ¿Será un MP4 fragmentado?');
+  if(!m.sps){m.sps=V.sps;m.pps=V.pps}
+  if(A&&!m.hdr)m.hdr=A.hdr;
+  const K=90000,vp=[],ap=[];
+  let vb=0,ab=0;
+  for(let i=0;i<V.n;i++){
+    const dts=off+Math.round(V.dts[i]*K/V.ts);
+    m.v.push({size:V.sizes[i],dts,pts:dts+Math.round(V.cts[i]*K/V.ts),key:V.sync?V.sync.has(i+1):true});
+    vp.push(b.subarray(V.off[i],V.off[i]+V.sizes[i]));vb+=V.sizes[i];
+  }
+  m.vch.push({off:m.off,n:V.n});m.parts.push(new Blob(vp));m.off+=vb;
+  let len=Math.round(V.dur*K/V.ts);
+  if(A&&A.n){
+    for(let i=0;i<A.n;i++){
+      m.a.push({size:A.sizes[i],pts:off+Math.round(A.dts[i]*K/A.ts),k:i===0?0:1});
+      ap.push(b.subarray(A.off[i],A.off[i]+A.sizes[i]));ab+=A.sizes[i];
+    }
+    m.ach.push({off:m.off,n:A.n});m.parts.push(new Blob(ap));m.off+=ab;
+    len=Math.max(len,Math.round(A.dur*K/A.ts));
+  }
+  return len;
+}
+async function runMp4(){
+  const mx=newMuxer();let off=0;
+  log('Los archivos son MP4 completos: se unen uno tras otro, sin recomprimir.');
+  for(let i=0;i<files.length;i++){
+    if(i%5===0)log('Procesando '+(i+1)+'/'+files.length+'...');
+    const buf=new Uint8Array(await files[i].arrayBuffer());
+    try{off+=addMp4(mx,buf,off)}catch(e){throw new Error(files[i].name+': '+e.message)}
+    $('p').value=((i+1)/files.length)*100;
+  }
+  log('Armando el MP4...');
+  done(finishMp4(mx),'drama_completo.mp4');
+}
+// </mp4in>
+
 const $=id=>document.getElementById(id);
 let files=[];
 const log=t=>{$('log').textContent+=t+'\n';$('log').scrollTop=1e9};
@@ -422,6 +561,7 @@ async function prep(rt,i){
 $('raw').onclick=async()=>{
   reset();nFix=0;
   try{
+    if(await isMp4(files[0])){log('Estos archivos son MP4 completos: usa el botón 2b.');busy(false);return}
     const rt=newRetimer(),parts=[];
     for(let i=0;i<files.length;i++){
       if(i%10===0)log('Procesando '+(i+1)+'/'+files.length+'...');
@@ -439,6 +579,7 @@ $('raw').onclick=async()=>{
 $('go').onclick=async()=>{
   reset();nFix=0;
   try{
+    if(await isMp4(files[0])){await runMp4();busy(false);return}
     const rt=newRetimer(),mx=newMuxer();
     for(let i=0;i<files.length;i++){
       if(i%10===0)log('Procesando '+(i+1)+'/'+files.length+'...');
